@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "asmotif"
 dynamic = ["version"]
-description = "Decompose tandem repeats into repeat units and plot them"
+description = "Customizable tandem repeat decomposition and plotting tool for long-read assembly sequences"
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = ["biopython", "edlib"]

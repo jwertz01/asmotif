@@ -12,7 +12,7 @@ MOTIF_HELP = "Main repeat unit (e.g. CGG); N matches any base (e.g. GCN)"
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="asmotif",
-        description="Decompose tandem repeats into repeat units and plot them.",
+        description="Customizable tandem repeat decomposition and plotting tool for long-read assembly sequences",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
