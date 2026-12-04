@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asmotif"
+dynamic = ["version"]
+description = "Decompose tandem repeats into repeat units and plot them"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = ["biopython", "edlib"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+asmotif = "asmotif.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "asmotif.__version__"}
