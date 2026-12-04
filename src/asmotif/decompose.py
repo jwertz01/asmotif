@@ -29,18 +29,18 @@ from Bio import SeqIO
 MIN_BOUNDARY_SHIFT_BP = 3
 # Window hits within this many motif lengths of each other form one cluster.
 DEFAULT_MAX_GAP_MOTIFS = 3
+# The ends of the repeat must be a run of at least this many consecutive units;
+# shorter runs of hits at either end are treated as flank.
+DEFAULT_MIN_EDGE_UNITS = 3
 # Default unit length range, as multiples of the motif length.
 MIN_UNIT_FACTOR = 0.75
 MAX_UNIT_FACTOR = 1.25
 # A runner-up cluster at least 1 / AMBIGUITY_RATIO the span of the largest
 # makes the repeat location ambiguous.
 AMBIGUITY_RATIO = 1.2
-# Flag sequences where more than this fraction of the motif hits lie outside
-# the chosen cluster; the repeat may have been truncated at an interruption.
-DISCARDED_HITS_WARN_FRACTION = 0.25
 # Edits allowed between a sequence's flank and the consensus flank before the
 # sequence is dropped as divergent.
-DEFAULT_MAX_FLANK_EDITS = 4
+DEFAULT_MAX_FLANK_EDITS = 3
 # Edits allowed when matching the flank anchors across sequences.
 DEFAULT_ANCHOR_MAX_EDITS = 1
 # Unit cost = edit distance + length_penalty * |length difference| + a penalty
@@ -61,7 +61,6 @@ class RepeatLocation(NamedTuple):
     end: int
     is_ambiguous: bool
     reverse: bool
-    discarded_hit_fraction: float
 
 
 def reverse_complement(seq):
@@ -165,16 +164,18 @@ def refine_boundary(hits, pos, max_shift):
 
 def locate_repeat(seq, motif, min_identity,
                   max_gap_motifs=DEFAULT_MAX_GAP_MOTIFS, both_strands=False,
-                  boundary_shift=None, edge_gap=None):
+                  boundary_shift=None, edge_gap=None,
+                  min_edge_units=DEFAULT_MIN_EDGE_UNITS):
     """Locate the repeat tract in `seq`.
 
     `boundary_shift` is how far the edges may be nudged to a better-matching
     window (None: derived from the motif length and `min_identity`).
     `edge_gap` is the largest gap, in bp, allowed between hits at the ends of
     the tract (None: the default maximum unit length). Leading or trailing runs
-    of hits contiguous at that spacing that span less than one motif length are
-    a lone motif copy in the flank (one copy gives several adjacent hits) and
-    are trimmed off; the interior may still bridge gaps up to `max_gap_motifs`.
+    of hits contiguous at that spacing that cover fewer than `min_edge_units`
+    consecutive units are treated as flank (e.g. a lone motif copy, or short
+    runs of the motif alternating with other sequence) and are trimmed off; the
+    interior may still bridge gaps up to `max_gap_motifs`.
 
     Returns a RepeatLocation, or None if no window matches the motif. With
     `both_strands`, the reverse-complemented motif is also searched and, if it
@@ -215,7 +216,6 @@ def locate_repeat(seq, motif, min_identity,
     is_ambiguous = runner_up is not None and (
         span(main_cluster) <= AMBIGUITY_RATIO * span(runner_up)
     )
-    discarded_hit_fraction = 1 - len(main_cluster) / len(hits)
 
     if reverse:
         seq = reverse_complement(seq)
@@ -225,7 +225,9 @@ def locate_repeat(seq, motif, min_identity,
 
     if edge_gap is None:
         edge_gap = math.ceil(MAX_UNIT_FACTOR * motif_len)
-    main_cluster = trim_stray_edges(main_cluster, edge_gap, min_span=motif_len)
+    main_cluster = trim_stray_edges(
+        main_cluster, edge_gap, min_span=(min_edge_units - 1) * motif_len
+    )
     start = main_cluster[0]
     end = main_cluster[-1] + motif_len
 
@@ -241,7 +243,7 @@ def locate_repeat(seq, motif, min_identity,
             end = refine_boundary(hits, end - motif_len, max_shift) + motif_len
 
     return RepeatLocation(
-        seq, start, end, is_ambiguous, reverse, discarded_hit_fraction
+        seq, start, end, is_ambiguous, reverse
     )
 
 
@@ -284,36 +286,51 @@ def find_anchor(region, anchor, max_edits):
     return spans
 
 
-def flank_diverges(seq, start, end, left_anchor, right_anchor, max_edits, slack):
-    """True if a flank next to the detected repeat has no match to the
-    consensus anchor within `max_edits`. The search is confined to the
-    neighbourhood of the detected edge, since a short anchor would otherwise
-    match somewhere in a long flank by chance, and reaches at most `slack` bp
-    into the tract, since the tract itself can resemble the anchor. A side
-    whose flank is shorter than its anchor also counts as divergent: it may be
-    truncated or come from a different locus.
+def flank_diverges(seq, start, end, left_anchor, right_anchor, max_edits):
+    """True if either flank of the final repeat boundaries `start`, `end` is
+    more than `max_edits` edits from its consensus anchor. A side whose flank
+    is shorter than its anchor also counts as divergent: it may be truncated or
+    come from a different locus.
     """
     if start < len(left_anchor) or len(seq) - end < len(right_anchor):
         return True
-    region = seq[max(0, start - len(left_anchor) - slack):start + slack]
-    if edlib.align(left_anchor, region, mode="HW", k=max_edits)["editDistance"] == -1:
-        return True
-    region = seq[max(0, end - slack):end + len(right_anchor) + slack]
-    return edlib.align(right_anchor, region, mode="HW", k=max_edits)["editDistance"] == -1
+    return (
+        edit_distance(left_anchor, seq[start - len(left_anchor):start]) > max_edits
+        or edit_distance(right_anchor, seq[end:end + len(right_anchor)]) > max_edits
+    )
 
 
-def snap_to_anchors(seq, start, end, left_anchor, right_anchor, max_edits, margin):
+def resembles_repeat(text, motif, max_edits):
+    """True if `text` is within `max_edits` of a stretch of the motif repeated,
+    i.e. it is probably repeat sequence rather than flank."""
+    tiling = motif * (len(text) // len(motif) + 2)
+    return edlib.align(
+        text, tiling, mode="HW", task="distance", additionalEqualities=MOTIF_EQUALITIES
+    )["editDistance"] <= max_edits
+
+
+def snap_to_anchors(seq, start, end, left_anchor, right_anchor, max_edits, margin, motif):
     """Move the repeat boundaries to the flank sequences shared across
-    sequences, using each anchor only if it has a single best match.
+    sequences, using each anchor only if it has a single best match that does
+    not look like repeat sequence.
 
     Anchors are searched only outside the detected repeat, apart from `margin`
     bp of overlap: stray motif-like hits in the flank can pull the detected
-    edge into it by about one cluster gap, but an anchor matching well inside
-    the tract would just be repeat sequence that resembles it.
+    edge into it by about one cluster gap. A match that is itself within
+    `max_edits` of the repeated motif is ignored, since an anchor that
+    resembles the repeat can match inside the tract.
     """
-    left_spans = find_anchor(seq[:min(len(seq), start + margin)], left_anchor, max_edits)
+    left_region = seq[:min(len(seq), start + margin)]
+    left_spans = [
+        (s, e) for s, e in find_anchor(left_region, left_anchor, max_edits)
+        if not resembles_repeat(left_region[s:e], motif, max_edits)
+    ]
     right_offset = max(0, end - margin)
-    right_spans = find_anchor(seq[right_offset:], right_anchor, max_edits)
+    right_region = seq[right_offset:]
+    right_spans = [
+        (s, e) for s, e in find_anchor(right_region, right_anchor, max_edits)
+        if not resembles_repeat(right_region[s:e], motif, max_edits)
+    ]
     new_start, new_end = start, end
     if left_spans:
         new_start = min((e for _, e in left_spans), key=lambda e: abs(e - start))
@@ -422,6 +439,13 @@ def add_arguments(parser):
         "(default: --max_len)",
     )
     parser.add_argument(
+        "--min_edge_units", type=int, default=DEFAULT_MIN_EDGE_UNITS,
+        help="The ends of the repeat must be a run of at least this many "
+        "consecutive motif copies; shorter runs of the motif at either end, "
+        "such as motif copies alternating with other sequence next to the "
+        f"repeat, are trimmed off (default: {DEFAULT_MIN_EDGE_UNITS})",
+    )
+    parser.add_argument(
         "--keep_ambiguous", action="store_true",
         help="Decompose sequences where a second repeat-like region is nearly "
         "as large as the chosen one, using the largest (default: skip them)",
@@ -452,9 +476,9 @@ def add_arguments(parser):
         "to the motif",
     )
     parser.add_argument(
-        "--silent", action="store_true",
-        help="Do not report each skipped, ambiguous, divergent or possibly "
-        "truncated sequence (the summary counts are still printed)"
+        "-v", "--verbose", action="store_true",
+        help="Report each skipped, ambiguous or divergent sequence "
+        "(default: only print summary counts)",
     )
 
 
@@ -485,6 +509,8 @@ def finalize_args(parser, args):
         parser.error("--boundary_shift must be >= 0")
     if args.max_gap_motifs <= 0:
         parser.error("--max_gap_motifs must be > 0")
+    if args.min_edge_units < 1:
+        parser.error("--min_edge_units must be >= 1")
     if args.edge_gap is not None and args.edge_gap < 1:
         parser.error("--edge_gap must be >= 1")
     if min(args.length_penalty, args.first_base_penalty, args.last_base_penalty) < 0:
@@ -511,33 +537,26 @@ def decompose(args):
     right_anchors = []
     n_ambiguous = 0
     n_no_repeat = 0
-    n_possibly_truncated = 0
     for record in SeqIO.parse(args.fasta, "fasta"):
         loc = locate_repeat(
             str(record.seq).upper(), motif, args.min_identity,
             args.max_gap_motifs, args.both_strands, args.boundary_shift,
             args.edge_gap if args.edge_gap is not None else args.max_len,
+            args.min_edge_units,
         )
         if loc is None:
-            if not args.silent:
+            if args.verbose:
                 print(f"Repeat not found for {record.id} - skipping")
             n_no_repeat += 1
             continue
         if loc.is_ambiguous:
             n_ambiguous += 1
             if not args.keep_ambiguous:
-                if not args.silent:
+                if args.verbose:
                     print(f"Ambiguous repeat for {record.id} - skipping")
                 continue
-            if not args.silent:
+            if args.verbose:
                 print(f"Ambiguous cluster for {record.id}")
-        if loc.discarded_hit_fraction > DISCARDED_HITS_WARN_FRACTION:
-            n_possibly_truncated += 1
-            if not args.silent:
-                print(
-                    f"{loc.discarded_hit_fraction:.0%} of motif hits for "
-                    f"{record.id} lie outside the chosen repeat"
-                )
         if loc.start >= args.anchor_bp:
             left_anchors.append(loc.seq[loc.start - args.anchor_bp:loc.start])
         if len(loc.seq) - loc.end >= args.anchor_bp:
@@ -547,12 +566,6 @@ def decompose(args):
     ambiguous_note = "" if args.keep_ambiguous else " (skipped)"
     print(f"{n_ambiguous} ambiguous sequences{ambiguous_note}")
     print(f"{n_no_repeat} sequences with no repeat")
-    if not args.silent and n_possibly_truncated:
-        print(
-            f"{n_possibly_truncated} sequences with >{DISCARDED_HITS_WARN_FRACTION:.0%} "
-            "of motif hits outside the chosen repeat; it may be truncated at an "
-            "interruption (see --max_gap_motifs)"
-        )
     if not located:
         sys.exit("Error: no sequence with a usable repeat")
 
@@ -573,24 +586,23 @@ def decompose(args):
             )
         for record_id, loc in located:
             seq = loc.seq
-            if flank_diverges(
+            start, end = snap_to_anchors(
                 seq, loc.start, loc.end, common_left, common_right,
-                args.max_flank_edits, len(args.motif),
+                args.anchor_max_edits, margin, motif,
+            )
+            if flank_diverges(
+                seq, start, end, common_left, common_right, args.max_flank_edits
             ):
-                if not args.silent:
+                if args.verbose:
                     print(f"Flank diverges from the consensus for {record_id} - skipping")
                 n_divergent += 1
                 continue
-            start, end = snap_to_anchors(
-                seq, loc.start, loc.end, common_left, common_right,
-                args.anchor_max_edits, margin,
-            )
             segments = split_into_units(
                 seq[start:end], motif, args.min_len, args.max_len,
                 args.length_penalty, args.first_base_penalty, args.last_base_penalty,
             )
             if not segments:
-                if not args.silent:
+                if args.verbose:
                     print(f"No segmentation found for {record_id} - skipping")
                 n_unsegmented += 1
                 continue

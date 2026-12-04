@@ -20,8 +20,8 @@ Installation via pip:
 ```bash
 git clone https://github.com/jwertz01/asmotif.git; cd asmotif
 pip install .
-This creates the asmotif binary in the bin directory of your python path.
 ```
+This creates the asmotif binary in the bin directory of your python path.
 
 ## Quick start
 
@@ -65,7 +65,7 @@ CCGCCACCGC
 ```
 
 Sequences with no repeat, an ambiguous repeat, a divergent flank or no valid
-segmentation are skipped, and a message is printed for each unless `--silent` is passed.
+segmentation are skipped. The number skipped for each reason is printed as a summary, and `-v` lists each sequence.
 
 Parameters/ options:
 - `fasta` Input FASTA with repeats plus flanking sequence
@@ -74,12 +74,13 @@ Parameters/ options:
 - `-f`, `--flank_bp` [10] Max flanking bp kept on each side in the output
 - `--anchor_bp` [same as `--flank_bp`] Length of the flanks used to anchor repeat boundaries across sequences
 - `--anchor_max_edits` [1] Edits allowed when matching the anchor flanks, so a SNP or indel in a flank does not prevent anchoring (0 = exact)
-- `--max_flank_edits` [4] Sequences whose flank next to the repeat is missing or differs from the consensus anchor flank by more edits than this are dropped as divergent.
+- `--max_flank_edits` [3] Sequences whose final flank on either side (the `--anchor_bp` bases next to the repeat) is missing or differs from the consensus anchor flank by more edits than this are dropped as divergent.
 - `--min_len` [`floor(0.75 * len(motif))` (at least 1)] Min repeat unit length
 - `--max_len` [`ceil(1.25 * len(motif))`] Max repeat unit length
 - `-m`, `--min_identity` [0.8] Min identity to the motif for the initial sliding-window matches
 - `--boundary_shift` [`max(3, min(ceil(allowed_edits / 2) + 1, len(motif) - 1))`, where `allowed_edits` is the number of edits `-m` permits in a motif-length window (`floor((1 - m) * len(motif))`)] This works out to 3 for motifs up to about 20 bp at the default `-m` Max bp the repeat's first/last edge may move to a better-matching window; 0 disables
 - `--edge_gap` [`--max_len`] Stricter gap, in bp, for the ends of the repeat (see below)
+- `--min_edge_units` [3] The ends of the repeat must be a run of at least this many consecutive motif copies. Shorter runs of the motif at either end, such as motif copies alternating with other sequence next to the repeat, are trimmed off
 - `--max_gap_motifs` [3] Motif hits closer than this many motif lengths are joined into one repeat. Raise it to bridge interruptions inside a repeat
 - `--keep_ambiguous` [off] Decompose sequences where a second repeat-like region is nearly as large as the chosen one, instead of skipping them (see below)
 - `--both_strands` [off] Also search for the reverse-complemented motif (see below)
@@ -87,7 +88,7 @@ Parameters/ options:
 - `--first_base_penalty` [2] DP cost when a unit does not start with the motif's first base
 - `--last_base_penalty` [1] DP cost when a unit does not end with the motif's last base
 - `--report PATH` [off] Also write a TSV with every unit's coordinates and edit distance to the motif
-- `--silent` [off] Do not report each skipped, ambiguous, divergent or possibly truncated sequence
+- `-v`, `--verbose` [off] Report each skipped, ambiguous or divergent sequence, not just the summary counts
 
 
 ### `asmotif plot`
@@ -127,3 +128,8 @@ Params/ options:
 - `motif` Main repeat unit, e.g. `CAG` (case-insensitive). `N` matches any base, e.g. `GCN` for polyalanine
 - `-o`, `--out_prefix` the input path without its extension Output prefix: writes `<prefix>_decomp.fa` and `<prefix>.html`
 - All `decomp` and `plot` options (see above), except `decomp`'s `-o`/`--out_fasta` and `plot`'s `-o`/`--output`, which `--out_prefix` replaces
+
+## Limitations
+Not recommended for motif lengths above ~50 bp.
+
+Does not currently support multiple motifs as input. In this case, a consensus motif can be provided with a wide sequence and/ or length divergence (`--min_identity`, `--min_len`, `--max_len`).

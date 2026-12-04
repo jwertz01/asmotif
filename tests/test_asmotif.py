@@ -104,3 +104,63 @@ def test_any_haplotype_name_format(tmp_path):
     page, units = plot.plot_html(fasta)
     assert set(units) == set(names)
     assert page.count("<tr><td") == 1
+
+
+ANCHOR = "AGCTCGCCGC"
+RIGHT = "TTGACCATGA"
+
+
+def _decomp_ids(tmp_path, left_flanks, n_common=20):
+    """Decompose GCC repeats with `n_common` copies of ANCHOR as the left flank
+    plus one sequence per entry of `left_flanks`; return the IDs kept."""
+    lines = [f">common{i}\nTACGGATTCA{ANCHOR}{'GCC' * 14}{RIGHT}ACGTTACCAG\n" for i in range(n_common)]
+    lines += [
+        f">{name}\nTACGGATTCA{flank}{'GCC' * 14}{RIGHT}ACGTTACCAG\n"
+        for name, flank in left_flanks.items()
+    ]
+    fasta, out = tmp_path / "in.fa", tmp_path / "out.fa"
+    fasta.write_text("".join(lines))
+    main(["decomp", str(fasta), "GCC", "-o", str(out)])
+    return {line[1:].strip() for line in out.read_text().splitlines() if line.startswith(">")}
+
+
+def test_flank_is_compared_directly_to_the_anchor(tmp_path):
+    kept = _decomp_ids(tmp_path, {
+        "three_edits": "TGATGGCCGC",
+        "four_edits": "TGATGGGCGC",
+        "unrelated": "CGCCAGAGCG",  # 6 edits
+    })
+    assert "three_edits" in kept  # at the default --max_flank_edits of 3
+    assert "four_edits" not in kept
+    assert "unrelated" not in kept
+
+
+def test_stray_motif_hit_in_flank_does_not_move_boundary_into_repeat(tmp_path):
+    kept = _decomp_ids(tmp_path, {"stray": "AGTTCG" + "GCCA"})
+    assert "stray" not in kept
+    out = (tmp_path / "out.fa").read_text().split(">")[1:]
+    for record in out:
+        lines = record.splitlines()
+        assert lines[1] == ANCHOR and all(u == "GCC" for u in lines[2:-1])
+
+
+def test_min_edge_units_trims_motif_copies_alternating_with_other_sequence(tmp_path):
+    # GCC pairs alternating with other triplets on both sides of a pure tract
+    # (one GCT interruption inside it) must not be taken as part of the repeat.
+    left = "TGACGAT" + "GCCGCCGCAGCCGCCGCT"
+    right = "GCAGCCGCCGCTGCCGCCGCG" + "TAGGATCCTTGAGAATCCGTAGCTA"
+    records = {
+        f"s{i}": (left + "GCC" * n1 + "GCT" + "GCC" * n2 + right, n1 + n2 + 1)
+        for i, (n1, n2) in enumerate([(8, 6), (14, 12), (10, 9), (11, 7)] * 3)
+    }
+    fasta, out = tmp_path / "in.fa", tmp_path / "out.fa"
+    fasta.write_text("".join(f">{k}\n{s}\n" for k, (s, _) in records.items()))
+    main(["decomp", str(fasta), "GCC", "-o", str(out), "--max_gap_motifs", "3"])
+    kept = {}
+    for record in out.read_text().split(">")[1:]:
+        name, *lines = record.splitlines()
+        kept[name] = lines
+    assert set(kept) == set(records)
+    for name, lines in kept.items():
+        assert len(lines) - 2 == records[name][1]
+        assert lines[0] == left[-10:] and lines[-1] == right[:10]
